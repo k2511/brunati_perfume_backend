@@ -23,6 +23,8 @@ const adminPolicyController = require("../controllers/admin/adminPolicyControlle
 /* ─── PUBLIC: Auth (no token required) ─── */
 router.post("/login", adminAuthController.adminLogin);
 router.post("/logout", adminAuthController.adminLogout);
+router.post("/forgot-password/send-otp", adminAuthController.sendAdminForgotPasswordOtp);
+router.post("/forgot-password/reset", adminAuthController.adminForgotPassword);
 router.post("/forgot-password", adminAuthController.adminForgotPassword);
 
 /* ─── All routes below this line require a valid admin JWT cookie ─── */

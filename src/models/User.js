@@ -29,7 +29,14 @@ const userSchema = new mongoose.Schema({
     isAdmin: {
         type: Boolean,
         default: false
-    }
+    },
+    adminResetOtpHash: String,
+    adminResetOtpExpires: Date,
+    adminResetOtpAttempts: {
+        type: Number,
+        default: 0
+    },
+    adminResetOtpSentAt: Date
 
 }, { timestamps: true });
 

@@ -28,6 +28,10 @@ const adminMiddleware = async (req, res, next) => {
             return res.status(401).json({ status: false, message: msg, data: null });
         }
 
+        if (!decoded.isAdmin) {
+            return res.status(401).json({ status: false, message: "Invalid admin session. Please sign in again.", data: null });
+        }
+
         const user = await User.findById(decoded.id).select("-password");
 
         if (!user || !user.isAdmin) {

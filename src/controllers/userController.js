@@ -180,6 +180,14 @@ exports.forgotPassword = async (req, res) => {
             return res.status(404).json({ status: false, message: "User not found with this phone number", data: null });
         }
 
+        if (user.isAdmin) {
+            return res.status(403).json({
+                status: false,
+                message: "Admin password cannot be reset here. Use the Admin login page with email verification.",
+                data: null
+            });
+        }
+
         user.password = newPassword;
         await user.save(); // Pre-save hook auto-hashes the new password
 
