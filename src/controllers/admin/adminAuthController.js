@@ -8,8 +8,45 @@ const COOKIE_OPTIONS = {
     httpOnly: true,                                     // JS cannot read the cookie
     secure: process.env.NODE_ENV === "production",      // HTTPS only in prod
     sameSite: process.env.NODE_ENV === "production" ? "none" : "lax", // Cross-site support if needed
-    maxAge: 24 * 60 * 60 * 1000,                        // 24 hours
+    maxAge: 12 * 60 * 60 * 1000,                        // 12 hours
     path: "/",                                          // Available across all routes
+};
+
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+
+const isStrongPassword = (pw) =>
+    typeof pw === "string" && pw.length >= 8 && /[A-Za-z]/.test(pw) && /\d/.test(pw);
+
+const signAdminToken = (user) =>
+    jwt.sign(
+        {
+            id: user._id,
+            isAdmin: true,
+            tokenVersion: user.adminTokenVersion || 1,
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: "12h" }
+    );
+
+const sendSecurityAlert = async (email, subject, headline, bodyText) => {
+    try {
+        if (!email || !process.env.EMAIL_USER || !process.env.EMAIL_PASS) return;
+        await sendEmail({
+            email,
+            subject,
+            message: `${headline}\n\n${bodyText}`,
+            html: `
+                <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 520px; margin: 0 auto; padding: 28px 24px; border: 1px solid #e5e7eb; background: #ffffff;">
+                    <p style="font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: #6e6e73; margin: 0 0 8px;">Brunati · Security Alert</p>
+                    <h2 style="margin: 0 0 14px; font-size: 18px; color: #111827;">${headline}</h2>
+                    <p style="font-size: 14px; color: #374151; line-height: 1.6; margin: 0;">${bodyText}</p>
+                </div>
+            `,
+        });
+    } catch (err) {
+        console.error("Admin security alert email failed:", err.message);
+    }
 };
 
 /**
@@ -51,9 +88,37 @@ exports.adminLogin = async (req, res) => {
             return res.status(401).json({ status: false, message: "Account password is not configured. Reset password via email verification.", data: null });
         }
 
+        // Check brute-force lockout
+        if (user.adminLockUntil && new Date(user.adminLockUntil).getTime() > Date.now()) {
+            const minsLeft = Math.ceil((new Date(user.adminLockUntil).getTime() - Date.now()) / 60000);
+            return res.status(429).json({
+                status: false,
+                message: `Too many failed attempts. Login locked for ${minsLeft} minute(s). Use Forgot Password via email OTP to unlock.`,
+                data: null,
+            });
+        }
+
         // 4. Verify password (bcrypt)
         const isMatch = await user.matchPassword(password);
         if (!isMatch) {
+            const attempts = (user.adminFailedLoginAttempts || 0) + 1;
+            user.adminFailedLoginAttempts = attempts;
+            if (attempts >= MAX_FAILED_ATTEMPTS) {
+                user.adminLockUntil = new Date(Date.now() + LOCK_DURATION_MS);
+                await user.save();
+                sendSecurityAlert(
+                    user.email,
+                    "Brunati Admin — Failed Login Lockout Alert",
+                    "Multiple Failed Admin Login Attempts",
+                    `There were ${attempts} failed login attempts on your Brunati Admin panel (${user.email}) at ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST. Admin login has been temporarily locked for 15 minutes.`
+                );
+                return res.status(429).json({
+                    status: false,
+                    message: "Too many failed attempts. Admin login locked for 15 minutes.",
+                    data: null,
+                });
+            }
+            await user.save();
             return res.status(401).json({
                 status: false,
                 message: "Invalid email or password",
@@ -61,15 +126,27 @@ exports.adminLogin = async (req, res) => {
             });
         }
 
-        // 5. Sign JWT
-        const token = jwt.sign(
-            { id: user._id, isAdmin: true },
-            process.env.JWT_SECRET,
-            { expiresIn: "24h" }
-        );
+        // Reset failed attempts on valid login
+        if (user.adminFailedLoginAttempts || user.adminLockUntil) {
+            user.adminFailedLoginAttempts = 0;
+            user.adminLockUntil = undefined;
+            await user.save();
+        }
+
+        // 5. Sign JWT with tokenVersion
+        const token = signAdminToken(user);
 
         // 6. Set httpOnly cookie (same pattern as adminMiddleware expects)
         res.cookie("adminToken", token, COOKIE_OPTIONS);
+
+        // Notify owner in background on every admin login
+        const reqIp = req.headers["x-forwarded-for"] || req.ip || "Unknown IP";
+        sendSecurityAlert(
+            user.email,
+            "Brunati Admin — New Sign-In Detected",
+            "Admin Panel Sign-In Alert",
+            `A sign-in to your Brunati Admin panel occurred on ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST from IP: ${reqIp}. If this was not you, reset your password immediately.`
+        );
 
         // 7. Return safe user payload (no password)
         return res.status(200).json({
@@ -119,7 +196,7 @@ exports.checkAuth = async (req, res) => {
  */
 exports.updateAdminProfile = async (req, res) => {
     try {
-        const { name, phone, newPass } = req.body;
+        const { name, phone, currentPass, newPass } = req.body;
         const user = await User.findById(req.user._id);
 
         if (!user || !user.isAdmin) {
@@ -128,19 +205,51 @@ exports.updateAdminProfile = async (req, res) => {
 
         if (name) user.name = name;
         if (phone !== undefined) user.phone = phone;
-        if (newPass && newPass.length >= 8) user.password = newPass;
+
+        let rotatedToken = null;
+        if (newPass) {
+            if (!currentPass || !(await user.matchPassword(currentPass))) {
+                return res.status(401).json({
+                    status: false,
+                    message: "Current password is required and must be correct to set a new password",
+                    data: null
+                });
+            }
+            if (!isStrongPassword(newPass)) {
+                return res.status(400).json({
+                    status: false,
+                    message: "New password must be at least 8 characters and include both letters and numbers",
+                    data: null
+                });
+            }
+            user.password = newPass;
+            user.adminTokenVersion = (user.adminTokenVersion || 1) + 1;
+            user.adminPasswordChangedAt = new Date();
+        }
 
         await user.save();
 
+        if (newPass) {
+            rotatedToken = signAdminToken(user);
+            res.cookie("adminToken", rotatedToken, COOKIE_OPTIONS);
+            sendSecurityAlert(
+                user.email,
+                "Brunati Admin — Password Changed",
+                "Admin Password Updated",
+                `Your Brunati Admin password was changed from Profile Settings on ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST. All other active admin sessions were logged out.`
+            );
+        }
+
         return res.status(200).json({
             status: true,
-            message: "Profile updated successfully",
+            message: newPass ? "Profile and password updated. Other sessions logged out." : "Profile updated successfully",
             data: {
                 id:      user._id,
                 name:    user.name,
                 email:   user.email,
                 phone:   user.phone,
                 isAdmin: user.isAdmin,
+                ...(rotatedToken ? { token: rotatedToken } : {}),
             }
         });
     } catch (error) {
@@ -268,8 +377,12 @@ exports.adminForgotPassword = async (req, res) => {
             return res.status(400).json({ status: false, message: "Email verification code (OTP) is required", data: null });
         }
 
-        if (!newPassword || typeof newPassword !== "string" || newPassword.length < 8) {
-            return res.status(400).json({ status: false, message: "New password must be at least 8 characters", data: null });
+        if (!isStrongPassword(newPassword)) {
+            return res.status(400).json({
+                status: false,
+                message: "New password must be at least 8 characters and include both letters and numbers",
+                data: null
+            });
         }
 
         const emailLower = email.toLowerCase().trim();
@@ -323,6 +436,10 @@ exports.adminForgotPassword = async (req, res) => {
         }
 
         user.password = newPassword;
+        user.adminTokenVersion = (user.adminTokenVersion || 1) + 1;
+        user.adminPasswordChangedAt = new Date();
+        user.adminFailedLoginAttempts = 0;
+        user.adminLockUntil = undefined;
         user.adminResetOtpHash = undefined;
         user.adminResetOtpExpires = undefined;
         user.adminResetOtpAttempts = 0;
@@ -332,6 +449,13 @@ exports.adminForgotPassword = async (req, res) => {
         // Clear any existing session cookie so admin must sign in with the new password
         const { maxAge, ...clearOptions } = COOKIE_OPTIONS;
         res.clearCookie("adminToken", clearOptions);
+
+        sendSecurityAlert(
+            user.email,
+            "Brunati Admin — Password Reset Completed",
+            "Admin Password Was Reset",
+            `Your Brunati Admin password was successfully reset via email OTP on ${new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST. All previous admin sessions have been logged out.`
+        );
 
         return res.status(200).json({
             status: true,
@@ -351,5 +475,29 @@ exports.adminLogout = (req, res) => {
     const { maxAge, ...clearOptions } = COOKIE_OPTIONS;
     res.clearCookie("adminToken", clearOptions);
     return res.status(200).json({ status: true, message: "Logged out", data: null });
+};
+
+/**
+ * POST /api/v1/admin/logout-all
+ * Revokes all active admin sessions across all devices and clears current cookie.
+ */
+exports.logoutAllAdminSessions = async (req, res) => {
+    try {
+        await User.findByIdAndUpdate(req.user._id, {
+            $inc: { adminTokenVersion: 1 },
+            $set: { adminPasswordChangedAt: new Date() }
+        });
+
+        const { maxAge, ...clearOptions } = COOKIE_OPTIONS;
+        res.clearCookie("adminToken", clearOptions);
+
+        return res.status(200).json({
+            status: true,
+            message: "All admin sessions have been logged out",
+            data: null
+        });
+    } catch (error) {
+        return res.status(500).json({ status: false, message: error.message, data: null });
+    }
 };
 

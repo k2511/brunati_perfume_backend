@@ -30,6 +30,16 @@ const userSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    adminTokenVersion: {
+        type: Number,
+        default: 1
+    },
+    adminPasswordChangedAt: Date,
+    adminFailedLoginAttempts: {
+        type: Number,
+        default: 0
+    },
+    adminLockUntil: Date,
     adminResetOtpHash: String,
     adminResetOtpExpires: Date,
     adminResetOtpAttempts: {

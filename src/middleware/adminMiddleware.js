@@ -38,6 +38,18 @@ const adminMiddleware = async (req, res, next) => {
             return res.status(403).json({ status: false, message: "Admin access required", data: null });
         }
 
+        const currentVersion = user.adminTokenVersion || 1;
+        if (!decoded.tokenVersion || decoded.tokenVersion !== currentVersion) {
+            return res.status(401).json({ status: false, message: "Session has been revoked. Please sign in again.", data: null });
+        }
+
+        if (user.adminPasswordChangedAt && decoded.iat) {
+            const changedTimestamp = Math.floor(new Date(user.adminPasswordChangedAt).getTime() / 1000);
+            if (decoded.iat < changedTimestamp - 1) {
+                return res.status(401).json({ status: false, message: "Password was changed. Please sign in again.", data: null });
+            }
+        }
+
         req.user = user;
         next();
 

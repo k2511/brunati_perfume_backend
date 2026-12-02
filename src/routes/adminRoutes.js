@@ -32,6 +32,7 @@ router.use(adminMiddleware);
 
 router.get("/check-auth", adminAuthController.checkAuth);
 router.put("/profile", adminAuthController.updateAdminProfile);
+router.post("/logout-all", adminAuthController.logoutAllAdminSessions);
 
 /* DASHBOARD */
 router.get("/dashboard", adminDashboardController.getDashboard);
